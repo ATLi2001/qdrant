@@ -4,7 +4,9 @@
 //! and point get carrying the `x-acvdb-client` and `x-acvdb-req` headers appends one CSV line to
 //! `<path>`. A write is logged by the peer the client sent it to, which ACVDB requires be the
 //! leader under `ordering=strong` (the highest peer id), with `position` = the leader's WAL
-//! op_num (`UpdateResult::operation_id`). A read runs on this peer's local replica only, under
+//! op_num (`UpdateResult::operation_id`). A batched upsert lists its writes' request ids in
+//! `x-acvdb-req` (comma-separated) and logs one line per id, all at the request's op_num, which
+//! ACVDB's script spreads over consecutive positions. A read runs on this peer's local replica only, under
 //! the update operation lock, and logs `applied`/`received` (`acvdb_read_positions`).
 //!
 //! Positions are raw WAL op_nums: ACVDB's experiment script rebases them so the first traced
@@ -64,11 +66,12 @@ pub fn init() {
     LazyLock::force(&TRACE);
 }
 
-/// The request's client and request ids, as in ACVDB's trace (`OpRecord`).
-#[derive(Clone, Copy, Debug)]
+/// The request's client and request ids, as in ACVDB's trace (`OpRecord`): one per write of a
+/// batched upsert, else one.
+#[derive(Clone, Debug)]
 pub struct TraceIds {
     client_id: u32,
-    req_id: u64,
+    req_ids: Vec<u64>,
 }
 
 /// Actix extractor: `Some` iff tracing is on and the request carries both id headers.
@@ -91,8 +94,13 @@ fn ids_from_request(req: &HttpRequest) -> Option<TraceIds> {
     let header = |name| req.headers().get(name).map(|value| value.to_str());
     match (header(CLIENT_HEADER), header(REQ_HEADER)) {
         (None, None) => None,
-        (Some(Ok(client)), Some(Ok(req))) => match (client.parse(), req.parse()) {
-            (Ok(client_id), Ok(req_id)) => Some(TraceIds { client_id, req_id }),
+        (Some(Ok(client)), Some(Ok(req))) => match (
+            client.parse(),
+            req.split(',')
+                .map(str::parse)
+                .collect::<Result<Vec<u64>, _>>(),
+        ) {
+            (Ok(client_id), Ok(req_ids)) => Some(TraceIds { client_id, req_ids }),
             (Err(_), _) | (_, Err(_)) => {
                 log::warn!("Malformed ACVDB trace ids {client:?}/{req:?}; not traced");
                 None
@@ -135,7 +143,7 @@ fn append(line: std::fmt::Arguments) {
     }
 }
 
-/// Log a write the leader took up at WAL op_num `position`.
+/// Log the writes of a request the leader took up at WAL op_num `position`.
 pub fn record_write(op: TracedOp, ids: TraceIds, position: Option<SeqNumberType>) {
     let Some(position) = position else {
         log::warn!(
@@ -145,11 +153,13 @@ pub fn record_write(op: TracedOp, ids: TraceIds, position: Option<SeqNumberType>
         return;
     };
     let node = TRACE.as_ref().map_or(0, |trace| trace.node);
-    let TraceIds { client_id, req_id } = ids;
-    append(format_args!(
-        "{},{client_id},{req_id},{node},{position},,,0\n",
-        op.name(),
-    ));
+    let TraceIds { client_id, req_ids } = ids;
+    for req_id in req_ids {
+        append(format_args!(
+            "{},{client_id},{req_id},{node},{position},,,0\n",
+            op.name(),
+        ));
+    }
 }
 
 /// A traced read in progress. It holds this peer's replica of the one shard at a fixed applied
@@ -157,13 +167,14 @@ pub fn record_write(op: TracedOp, ids: TraceIds, position: Option<SeqNumberType>
 /// while it lives, on the shard `shard_selector` names.
 pub struct TracedRead {
     op: TracedOp,
-    ids: TraceIds,
+    client_id: u32,
+    req_id: u64,
     applied: OwnedRwLockReadGuard<SeqNumberType>,
     received: SeqNumberType,
 }
 
 impl TracedRead {
-    /// `None` for an untraced request (`ids` is `None`).
+    /// `None` for an untraced request (`ids` is `None`, or lists more than one request).
     pub async fn start(
         op: TracedOp,
         ids: Option<TraceIds>,
@@ -171,7 +182,11 @@ impl TracedRead {
         auth: &Auth,
         collection_name: &str,
     ) -> Result<Option<Self>, StorageError> {
-        let Some(ids) = ids else {
+        let Some(TraceIds { client_id, req_ids }) = ids else {
+            return Ok(None);
+        };
+        let [req_id] = req_ids[..] else {
+            log::warn!("ACVDB-traced {} lists {req_ids:?}; not traced", op.name());
             return Ok(None);
         };
         let pass = auth.check_collection_access(
@@ -183,7 +198,8 @@ impl TracedRead {
         let (applied, received) = collection.acvdb_read_positions(TRACED_SHARD_ID).await?;
         Ok(Some(Self {
             op,
-            ids,
+            client_id,
+            req_id,
             applied,
             received,
         }))
@@ -199,10 +215,11 @@ impl TracedRead {
     /// taken up, and release the replica.
     pub fn record(self) {
         let node = TRACE.as_ref().map_or(0, |trace| trace.node);
-        let TraceIds { client_id, req_id } = self.ids;
         append(format_args!(
-            "{},{client_id},{req_id},{node},,{},{},\n",
+            "{},{},{},{node},,{},{},\n",
             self.op.name(),
+            self.client_id,
+            self.req_id,
             *self.applied,
             self.received,
         ));
