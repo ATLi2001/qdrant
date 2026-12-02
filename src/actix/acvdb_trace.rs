@@ -1,13 +1,10 @@
 //! ACVDB replica trace (ACVDB's `common/workload/replica-trace.h`).
 //!
-//! With `ACVDB_REPLICA_TRACE=<path>` and `ACVDB_NODE=<i>` set, each REST upsert, delete, search
-//! and point get carrying the `x-acvdb-client` and `x-acvdb-req` headers appends one CSV line to
-//! `<path>`. A write is logged by the peer the client sent it to, which ACVDB requires be the
-//! leader under `ordering=strong` (the highest peer id), with `position` = the leader's WAL
-//! op_num (`UpdateResult::operation_id`). A batched upsert lists its writes' request ids in
-//! `x-acvdb-req` (comma-separated) and logs one line per id, all at the request's op_num, which
-//! ACVDB's script spreads over consecutive positions. A read runs on this peer's local replica only, under
-//! the update operation lock, and logs `applied`/`received` (`acvdb_read_positions`).
+//! Traced REST requests carry a client ID (`x-acvdb-client`) and comma-separated request IDs
+//! (`x-acvdb-req`). The leader logs one row per write at the request's WAL op number. A read runs
+//! on this peer's local replica only, under the update operation lock, and logs
+//! `applied`/`received` (`acvdb_read_positions`). Rows go to `ACVDB_REPLICA_TRACE=<path>`, tagged
+//! with `ACVDB_NODE=<i>`.
 //!
 //! Positions are raw WAL op_nums: ACVDB's experiment script rebases them so the first traced
 //! write is position 1. Without the environment variables the headers are ignored and requests
@@ -174,7 +171,7 @@ pub struct TracedRead {
 }
 
 impl TracedRead {
-    /// `None` for an untraced request (`ids` is `None`, or lists more than one request).
+    /// Trace reads only when they carry exactly one request ID.
     pub async fn start(
         op: TracedOp,
         ids: Option<TraceIds>,
